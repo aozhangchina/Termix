@@ -1,0 +1,152 @@
+name: Build and sign Windows installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 0.1.0'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  build-sign-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Derive version
+        shell: pwsh
+        run: |
+          $raw = "${{ github.event.inputs.version || github.ref_name }}"
+          $version = $raw.TrimStart('v')
+          $parts = $version.Split('.')
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $appVersion = ($parts[0..3] -join '.')
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "APP_VERSION=$appVersion" >> $env:GITHUB_ENV
+
+      - name: Build binaries
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path termix-rs/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+          New-Item -ItemType Directory -Force build/staging | Out-Null
+          Copy-Item termix-rs/target/release/Termix.exe build/staging/Termix.exe -Force
+          Copy-Item termix-rs/target/release/TermixSetup.exe build/staging/TermixSetup.exe -Force
+          Copy-Item termix-rs/target/release/termix_shellext.dll build/staging/termix_shellext.dll -Force
+
+      - name: Upload unsigned binaries
+        id: upload-binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: termix-binaries-unsigned
+          path: build/staging/*
+          retention-days: 3
+
+      - name: Sign inner PE files with SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: binaries
+          github-artifact-id: ${{ steps.upload-binaries.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(env.VERSION) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 86400
+          output-artifact-directory: build/signed-binaries
+
+      - name: Stage signed binaries for NSIS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force installer/staging | Out-Null
+          Get-ChildItem build/signed-binaries -Recurse -File | Copy-Item -Destination installer/staging/ -Force
+          Get-ChildItem installer/staging | Select-Object Name, Length
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force output | Out-Null
+          Push-Location installer
+          & makensis /DAPP_VERSION=$env:APP_VERSION Termix.nsi
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw "makensis failed with exit code $code" }
+          Get-Item output/Termix-Store-Setup.exe | Select-Object FullName, Length
+
+      - name: Upload unsigned installer
+        id: upload-installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: termix-installer-unsigned
+          path: output/Termix-Store-Setup.exe
+          retention-days: 3
+
+      - name: Sign installer with SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(env.VERSION) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 86400
+          output-artifact-directory: build/signed-installer
+
+      - name: Verify signatures
+        shell: pwsh
+        run: |
+          $paths = @()
+          $paths += Get-ChildItem build/signed-binaries -Recurse -File -ErrorAction SilentlyContinue
+          $paths += Get-ChildItem build/signed-installer -Recurse -File -ErrorAction SilentlyContinue
+          foreach ($file in $paths) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            Write-Host "$($file.Name): $($signature.Status)"
+            if ($signature.Status -ne 'Valid') {
+              throw "Invalid signature: $($file.FullName)"
+            }
+          }
+
+      - name: Upload signed installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: termix-installer-signed
+          path: build/signed-installer/**/*
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $signed = Get-ChildItem build/signed-installer -Recurse -File | Where-Object { $_.Extension -eq '.exe' } | Select-Object -First 1
+          $asset = "output/Termix-Store-Setup-$env:VERSION.exe"
+          Copy-Item $signed.FullName $asset -Force
+          gh release create "${{ github.ref_name }}" $asset --title "Termix $env:VERSION" --generate-notes
+          if ($LASTEXITCODE -ne 0) {
+            gh release upload "${{ github.ref_name }}" $asset --clobber
+          }
