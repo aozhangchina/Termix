@@ -1,0 +1,54 @@
+[package]
+name = "termix"
+version = "0.1.0"
+edition = "2024"
+
+# 主程序 + 独立注册工具（双击即可在新电脑上注册拖放扩展）
+[[bin]]
+name = "termix"
+path = "src/main.rs"
+
+[[bin]]
+name = "TermixSetup"
+path = "src/bin/termix-setup.rs"
+
+[dependencies]
+chrono = "0.4.45"
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.18.0"
+ssh2 = "0.9.7"
+vt100 = "0.18.1"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 密码改用随配置目录同步的密钥文件加密（AES-256-GCM），不再绑定单台机器
+aes-gcm = "0.11"
+raw-window-handle = "0.6"
+drag = "2.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }
+# 拖出到资源管理器用 CF_HDROP + Copy Hook 外壳扩展（见 src/shelldrag.rs）
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_Marshal",
+    # TermixSetup.exe：加载 DLL 取导出、切控制台为 UTF-8、COM 验证
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    # 命令行注册/自检参数用 MessageBoxW 反馈结果（release 是 GUI 子系统，没有控制台）
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+[workspace]
+members = ["shellext"]
